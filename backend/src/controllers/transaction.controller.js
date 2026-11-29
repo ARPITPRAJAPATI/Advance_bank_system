@@ -4,6 +4,7 @@ const accountModel = require("../models/account.model")
 const emailService = require("../services/email.service")
 const auditService = require("../services/audit.service")
 const mongoose = require("mongoose")
+const { evaluateTransferRisk } = require("../ai/riskEngine")
 
 async function createTransaction(req, res) {
     const { fromAccount, toAccount, amount, idempotencyKey } = req.body;
@@ -90,7 +91,50 @@ async function createTransaction(req, res) {
         });
     }
 
-    
+    // Pre-flight balance check before starting database write session
+    const preFlightBalance = await fromUserAccount.getBalance();
+    if (preFlightBalance < numericAmount) {
+        return res.status(400).json({
+            message: `Insufficient balance. Current balance is ${preFlightBalance}. Required amount is ${numericAmount}`
+        });
+    }
+
+    // Tier-0 Deterministic Risk Evaluation (< 5ms)
+    const risk = await evaluateTransferRisk({
+        fromAccountId: fromAccount,
+        toAccountId: toAccount,
+        amount: numericAmount,
+        currentBalance: preFlightBalance
+    });
+
+    // If High Risk (Score >= 40), pause execution and demand Step-Up / AI Triage
+    if (risk.requiresAIInvestigation) {
+        await auditService.logAudit({
+            user: req.user._id,
+            action: 'TRANSFER_RISK_FLAGGED',
+            account: fromAccount,
+            details: {
+                amount: numericAmount,
+                toAccount,
+                riskScore: risk.riskScore,
+                riskLevel: risk.riskLevel,
+                reasons: risk.reasons,
+                evalTimeMs: risk.evalTimeMs
+            },
+            status: 'FLAGGED',
+            req
+        });
+
+        return res.status(403).json({
+            status: "CHALLENGE_REQUIRED",
+            message: "High-risk transfer pattern detected. Step-Up authentication required.",
+            riskScore: risk.riskScore,
+            riskLevel: risk.riskLevel,
+            reasons: risk.reasons,
+            requiresAIInvestigation: true
+        });
+    }
+
     const session = await mongoose.startSession();
     session.startTransaction();
 
@@ -238,7 +282,12 @@ async function createTransaction(req, res) {
 
     return res.status(201).json({
         message: "Transaction completed successfully",
-        transaction
+        transaction,
+        risk: {
+            score: risk.riskScore,
+            level: risk.riskLevel,
+            evalTimeMs: risk.evalTimeMs
+        }
     });
 }
 

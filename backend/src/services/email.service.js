@@ -22,11 +22,11 @@ transporter.verify((error, success) => {
 const sendEmail = async (to, subject, text, html) => {
   try {
     const info = await transporter.sendMail({
-      from: `"Kube Pay" <${process.env.EMAIL_USER}>`, 
-      to, 
-      subject, 
-      text, 
-      html, 
+      from: `"Kube Pay" <${process.env.EMAIL_USER}>`,
+      to,
+      subject,
+      text,
+      html,
     });
 
     console.log('Message sent: %s', info.messageId);
@@ -37,11 +37,11 @@ const sendEmail = async (to, subject, text, html) => {
 };
 
 async function sendRegistrationEmail(userEmail, name) {
-    const subject = "Welcome to Kube Pay 🚀";
+  const subject = "Welcome to Kube Pay 🚀";
 
-    const text = `Hello ${name}, thank you for registering on Kube Pay.`;
+  const text = `Hello ${name}, thank you for registering on Kube Pay.`;
 
-    const html = `
+  const html = `
     <div style="font-family: Arial; background:#f4f4f4; padding:20px;">
       <div style="max-width:600px; margin:auto; background:white; border-radius:10px; overflow:hidden;">
         
@@ -68,12 +68,12 @@ async function sendRegistrationEmail(userEmail, name) {
     </div>
     `;
 
-    await sendEmail(userEmail, subject, text, html);
+  await sendEmail(userEmail, subject, text, html);
 }
 async function sendTransactionEmail(userEmail, name, amount, toAccount) {
-    const subject = "Kube Pay Transaction Alert 🚨";
-    const text = `Hello ${name}, a transaction of ₹${amount} has been made to account ${toAccount}.`;
-    const html = `
+  const subject = "Kube Pay Transaction Alert 🚨";
+  const text = `Hello ${name}, a transaction of ₹${amount} has been made to account ${toAccount}.`;
+  const html = `
       <div style="font-family: Arial; background:#f4f4f4; padding:20px;">
         <div style="max-width:600px; margin:auto; background:white; border-radius:10px; overflow:hidden;">
           
@@ -90,13 +90,13 @@ async function sendTransactionEmail(userEmail, name, amount, toAccount) {
         </div>
       </div>
     `;
-    await sendEmail(userEmail, subject, text, html);
+  await sendEmail(userEmail, subject, text, html);
 }
 
 async function sendTransactionFailureEmail(userEmail, name, amount, toAccount) {
-    const subject = "Kube Pay Transaction Alert 🚨";
-    const text = `Hello ${name}, a transaction of ₹${amount} has failed.`;
-    const html = `
+  const subject = "Kube Pay Transaction Alert 🚨";
+  const text = `Hello ${name}, a transaction of ₹${amount} has failed.`;
+  const html = `
       <div style="font-family: Arial; background:#f4f4f4; padding:20px;">
         <div style="max-width:600px; margin:auto; background:white; border-radius:10px; overflow:hidden;">
           <div style="padding:20px;">
@@ -107,11 +107,11 @@ async function sendTransactionFailureEmail(userEmail, name, amount, toAccount) {
       </div>
     `;
 
-    await sendEmail(userEmail, subject, text, html);
+  await sendEmail(userEmail, subject, text, html);
 }
 
 module.exports = {
-     sendRegistrationEmail,
-     sendTransactionEmail,
-     sendTransactionFailureEmail
+  sendRegistrationEmail,
+  sendTransactionEmail,
+  sendTransactionFailureEmail
 };
