@@ -92,7 +92,54 @@ async function sendTransactionEmail(userEmail, name, amount, toAccount) {
     `;
   await sendEmail(userEmail, subject, text, html);
 }
+/**
+ * FinCrime Step-Up Challenge: Send 6-Digit OTP Email
+ */
+async function sendTransferOtpEmail(userEmail, name, otp, amount, toAccount) {
+  const subject = "KubePay Security Verification: High-Risk Transfer OTP 🚨";
+  const text = `Hello ${name}, your OTP for authorizing transfer of ₹${amount} is ${otp}. Valid for 5 minutes.`;
+  const html = `
+      <div style="font-family: Arial, sans-serif; background:#f4f4f4; padding:20px;">
+        <div style="max-width:550px; margin:auto; background:white; border-radius:10px; overflow:hidden; border: 1px solid #e5e7eb;">
+          
+          <div style="background:#dc2626; color:white; padding:20px; text-align:center;">
+            <h2 style="margin:0;">Security Verification Required 🚨</h2>
+            <p style="margin:5px 0 0 0; font-size:14px;">Suspicious or High-Value Transfer Pattern Detected</p>
+          </div>
 
+          <div style="padding:25px; color:#1f2937;">
+            <p>Hello <b>${name}</b>,</p>
+            <p>Our Risk Engine detected an unusual transfer attempt on your account:</p>
+            
+            <div style="background:#f9fafb; border:1px solid #e5e7eb; padding:12px; border-radius:6px; margin:15px 0;">
+              <p style="margin:4px 0;"><strong>Amount:</strong> ₹${amount}</p>
+              <p style="margin:4px 0;"><strong>Recipient Account:</strong> ${toAccount}</p>
+            </div>
+
+            <p style="text-align:center; margin:25px 0 10px 0;">Use the following One-Time Password (OTP) to authorize this transaction:</p>
+            
+            <div style="text-align:center;">
+              <span style="display:inline-block; font-size:32px; font-weight:bold; letter-spacing:6px; color:#111827; background:#fee2e2; padding:12px 28px; border-radius:8px; border:2px dashed #dc2626;">
+                ${otp}
+              </span>
+            </div>
+
+            <p style="text-align:center; color:#6b7280; font-size:13px; margin-top:15px;">
+              ⏱️ This OTP is strictly valid for <b>5 minutes</b>. Do not share this OTP with anyone, including bank staff.
+            </p>
+            
+            <hr style="border:none; border-top:1px solid #e5e7eb; margin:20px 0;" />
+            <p style="font-size:12px; color:#9ca3af; margin:0;">
+              If you did not initiate this transaction, please immediately freeze your account via the KubePay mobile app or web portal.
+            </p>
+          </div>
+
+        </div>
+      </div>
+    `;
+
+  await sendEmail(userEmail, subject, text, html);
+}
 async function sendTransactionFailureEmail(userEmail, name, amount, toAccount) {
   const subject = "Kube Pay Transaction Alert 🚨";
   const text = `Hello ${name}, a transaction of ₹${amount} has failed.`;
@@ -113,5 +160,6 @@ async function sendTransactionFailureEmail(userEmail, name, amount, toAccount) {
 module.exports = {
   sendRegistrationEmail,
   sendTransactionEmail,
-  sendTransactionFailureEmail
+  sendTransactionFailureEmail,
+  sendTransferOtpEmail
 };

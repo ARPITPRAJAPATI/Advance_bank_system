@@ -5,6 +5,7 @@ const transactionController = require("../controllers/transaction.controller");
 const transactionRouter = express.Router();
 
 transactionRouter.post("/", authMiddleware.authMiddleware, transactionController.createTransaction);
+transactionRouter.post("/verify-challenge", authMiddleware.authMiddleware, transactionController.verifyChallengeAndExecute);
 transactionRouter.post("/withdraw", authMiddleware.authMiddleware, transactionController.createWithdrawalTransaction);
 transactionRouter.get("/my-transactions", authMiddleware.authMiddleware, transactionController.getUserTransactions);
 

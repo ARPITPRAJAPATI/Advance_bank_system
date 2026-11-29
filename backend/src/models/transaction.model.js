@@ -32,6 +32,29 @@ const transactionSchema = new mongoose.Schema({
         required: [true, "Transaction must have an idempotency key"],
         unique: [true, "Idempotency key must be unique"],
         index: true
+    },
+    remarks: {
+        type: String,
+        maxlength: [200, "Remarks cannot exceed 200 characters"],
+        trim: true,
+        default: ""
+    },
+    ipAddress: {
+        type: String,
+        trim: true,
+        default: "UNKNOWN"
+    },
+    userAgent: {
+        type: String,
+        trim: true,
+        maxlength: [512, "User-Agent cannot exceed 512 characters"],
+        default: "UNKNOWN"
+    },
+    deviceId: {
+        type: String,
+        trim: true,
+        maxlength: [128, "Device ID cannot exceed 128 characters"],
+        default: "UNKNOWN"
     }
 
 }, { timestamps: true })

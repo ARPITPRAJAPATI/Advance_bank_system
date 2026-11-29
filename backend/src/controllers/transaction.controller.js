@@ -4,10 +4,205 @@ const accountModel = require("../models/account.model")
 const emailService = require("../services/email.service")
 const auditService = require("../services/audit.service")
 const mongoose = require("mongoose")
+const crypto = require("crypto")
+const transferChallengeModel = require("../models/transferChallenge.model")
 const { evaluateTransferRisk } = require("../ai/riskEngine")
+const { investigateTransferWithAI } = require("../ai/fincrimeInvestigator")
+
+/**
+ * Extracts normalized network and device metadata from an incoming Express request.
+ */
+function extractRequestContext(req) {
+    const forwarded = req?.headers?.["x-forwarded-for"];
+    const ipAddress =
+        (typeof forwarded === "string" && forwarded.split(",")[0].trim()) ||
+        req?.socket?.remoteAddress ||
+        req?.ip ||
+        "UNKNOWN";
+    const userAgent = req?.headers?.["user-agent"]?.trim() || "UNKNOWN";
+    const deviceId = req?.headers?.["x-device-id"]?.trim() || "UNKNOWN";
+    return { ipAddress, userAgent, deviceId };
+}
+
+/**
+ * Executes the ACID double-entry transfer (daily limit, balance check, ledger credit/debit, audit, email).
+ * Shared cleanly between direct transfers, AI-de-escalated transfers, and OTP-verified challenges.
+ */
+async function executeAtomicTransfer({
+    fromUserAccount,
+    toAccount,
+    numericAmount,
+    idempotencyKey,
+    remarks = "",
+    ipAddress = "UNKNOWN",
+    userAgent = "UNKNOWN",
+    deviceId = "UNKNOWN",
+    req
+}) {
+    const fromAccount = fromUserAccount._id;
+    const session = await mongoose.startSession();
+    session.startTransaction();
+
+    let transaction;
+
+    try {
+        await accountModel.findOneAndUpdate(
+            { _id: fromAccount },
+            { $set: { lastTransactionAt: new Date() } },
+            { session }
+        );
+
+        const startOfToday = new Date();
+        startOfToday.setHours(0, 0, 0, 0);
+
+        const todaysDebits = await transactionModel.aggregate([
+            {
+                $match: {
+                    fromAccount: fromUserAccount._id,
+                    status: "COMPLETED",
+                    createdAt: { $gte: startOfToday }
+                }
+            },
+            {
+                $group: {
+                    _id: null,
+                    totalToday: { $sum: "$amount" }
+                }
+            }
+        ]).session(session);
+
+        const spentToday = todaysDebits[0]?.totalToday || 0;
+        const DAILY_LIMIT = 50000;
+
+        if (spentToday + numericAmount > DAILY_LIMIT) {
+            await session.abortTransaction();
+            session.endSession();
+            return {
+                ok: false,
+                statusCode: 400,
+                body: {
+                    message: `Daily transfer limit exceeded. Max daily limit: ₹${DAILY_LIMIT}. Already spent today: ₹${spentToday}. Attempted: ₹${numericAmount}`
+                }
+            };
+        }
+
+        const balance = await fromUserAccount.getBalance();
+        if (balance < numericAmount) {
+            await session.abortTransaction();
+            session.endSession();
+            return {
+                ok: false,
+                statusCode: 400,
+                body: {
+                    message: `Insufficient balance. Current balance is ${balance}. Required amount is ${numericAmount}`
+                }
+            };
+        }
+
+        const [txn] = await transactionModel.create([{
+            fromAccount,
+            toAccount,
+            amount: numericAmount,
+            idempotencyKey,
+            remarks,
+            ipAddress,
+            userAgent,
+            deviceId,
+            status: "PENDING"
+        }], { session });
+
+        transaction = txn;
+
+        await ledgerModel.create([{
+            account: toAccount,
+            amount: numericAmount,
+            transaction: transaction._id,
+            type: "CREDIT"
+        }], { session });
+
+        await ledgerModel.create([{
+            account: fromAccount,
+            amount: numericAmount,
+            transaction: transaction._id,
+            type: "DEBIT"
+        }], { session });
+
+        transaction.status = "COMPLETED";
+        await transaction.save({ session });
+
+        await session.commitTransaction();
+        session.endSession();
+
+        await auditService.logAudit({
+            user: req.user._id,
+            action: 'TRANSFER_SUCCESS',
+            account: fromAccount,
+            details: {
+                amount: numericAmount,
+                toAccount,
+                transactionId: transaction._id,
+                idempotencyKey,
+                remarks
+            },
+            req
+        });
+    } catch (err) {
+        await session.abortTransaction();
+        session.endSession();
+
+        if (err.code === 11000) {
+            const existingTxn = await transactionModel.findOne({ idempotencyKey });
+            return {
+                ok: false,
+                statusCode: 200,
+                body: {
+                    message: "Transaction already processed (concurrent request handled)",
+                    transaction: existingTxn
+                }
+            };
+        }
+
+        await auditService.logAudit({
+            user: req.user._id,
+            action: 'TRANSFER_FAILED',
+            account: fromAccount,
+            details: {
+                amount: numericAmount,
+                toAccount,
+                error: err.message
+            },
+            status: 'FAILED',
+            req
+        });
+
+        return {
+            ok: false,
+            statusCode: 500,
+            body: {
+                message: "Transaction failed to process",
+                error: err.message
+            }
+        };
+    }
+
+    try {
+        await emailService.sendTransactionEmail(
+            req.user.email,
+            req.user.name,
+            numericAmount,
+            toAccount
+        );
+    } catch (emailErr) {
+        console.error("Email notification error (non-blocking):", emailErr.message);
+    }
+
+    return { ok: true, transaction };
+}
 
 async function createTransaction(req, res) {
-    const { fromAccount, toAccount, amount, idempotencyKey } = req.body;
+    const { fromAccount, toAccount, amount, idempotencyKey, remarks } = req.body;
+    const { ipAddress, userAgent, deviceId } = extractRequestContext(req);
+    const safeRemarks = typeof remarks === "string" ? remarks.trim().slice(0, 200) : "";
 
     
     if (!fromAccount || !toAccount || amount === undefined || !idempotencyKey) {
@@ -104,190 +299,310 @@ async function createTransaction(req, res) {
         fromAccountId: fromAccount,
         toAccountId: toAccount,
         amount: numericAmount,
-        currentBalance: preFlightBalance
+        currentBalance: preFlightBalance,
+        ipAddress,
+        userAgent,
+        deviceId
     });
 
-    // If High Risk (Score >= 40), pause execution and demand Step-Up / AI Triage
+    let aiVerdict = null;
+
+    // If High Risk (Score >= 40), invoke Tier-1 AI Investigator + Policy RAG
     if (risk.requiresAIInvestigation) {
-        await auditService.logAudit({
-            user: req.user._id,
-            action: 'TRANSFER_RISK_FLAGGED',
-            account: fromAccount,
-            details: {
-                amount: numericAmount,
+        const populatedToAccount = await accountModel
+            .findById(toAccount)
+            .populate("user", "name email");
+
+        aiVerdict = await investigateTransferWithAI({
+            senderUser: req.user,
+            fromAccountId: fromAccount,
+            toAccount: populatedToAccount,
+            amount: numericAmount,
+            currentBalance: preFlightBalance,
+            riskScore: risk.riskScore,
+            reasons: risk.reasons,
+            remarks: safeRemarks,
+            ipAddress,
+            userAgent,
+            deviceId,
+            lastSession: risk.breakdown?.deviceAndIp?.lastSession || null
+        });
+
+        // CASE 1: AI De-escalation (False Positive Suppression) -> proceed without OTP
+        if (aiVerdict.decision === "DE_ESCALATE_ALLOW") {
+            await auditService.logAudit({
+                user: req.user._id,
+                action: 'TRANSFER_DE_ESCALATED_BY_AI',
+                account: fromAccount,
+                details: {
+                    amount: numericAmount,
+                    toAccount,
+                    originalRiskScore: risk.riskScore,
+                    aiReasoning: aiVerdict.reasoning,
+                    typology: aiVerdict.typology,
+                    evalTimeMs: aiVerdict.evalTimeMs
+                },
+                status: 'SUCCESS',
+                req
+            });
+        }
+        // CASE 2: Emergency Freeze (Severe Malicious Attack)
+        else if (aiVerdict.decision === "EMERGENCY_FREEZE") {
+            fromUserAccount.status = "FROZEN";
+            await fromUserAccount.save();
+
+            await auditService.logAudit({
+                user: req.user._id,
+                action: 'ACCOUNT_FROZEN_BY_AI',
+                account: fromAccount,
+                details: {
+                    amount: numericAmount,
+                    toAccount,
+                    aiReasoning: aiVerdict.reasoning,
+                    sarDraft: aiVerdict.sarDraft
+                },
+                status: 'FROZEN',
+                req
+            });
+
+            return res.status(403).json({
+                status: "ACCOUNT_FROZEN",
+                message: "Critical security violation detected. Account has been automatically FROZEN for your protection.",
+                reason: aiVerdict.reasoning
+            });
+        }
+        // CASE 3: Step-Up Challenge Required (Default / Suspicious Mule / ATO)
+        else {
+            const rawOtp = crypto.randomInt(100000, 999999).toString();
+            const otpHash = crypto.createHash("sha256").update(rawOtp).digest("hex");
+
+            const challenge = await transferChallengeModel.create({
+                user: req.user._id,
+                fromAccount,
                 toAccount,
+                amount: numericAmount,
+                idempotencyKey,
+                remarks: safeRemarks,
+                ipAddress,
+                userAgent,
+                deviceId,
+                otpHash,
+                riskScore: risk.riskScore,
+                reasons: risk.reasons,
+                aiVerdict,
+                expiresAt: new Date(Date.now() + 5 * 60 * 1000)
+            });
+
+            try {
+                await emailService.sendTransferOtpEmail(
+                    req.user.email,
+                    req.user.name,
+                    rawOtp,
+                    numericAmount,
+                    toAccount
+                );
+            } catch (emailErr) {
+                console.error("Failed to dispatch challenge email:", emailErr.message);
+            }
+
+            await auditService.logAudit({
+                user: req.user._id,
+                action: 'TRANSFER_CHALLENGE_TRIGGERED',
+                account: fromAccount,
+                details: {
+                    challengeId: challenge._id,
+                    amount: numericAmount,
+                    toAccount,
+                    riskScore: risk.riskScore,
+                    aiVerdict: aiVerdict.decision,
+                    aiReasoning: aiVerdict.reasoning,
+                    sarDraft: aiVerdict.sarDraft
+                },
+                status: 'FLAGGED',
+                req
+            });
+
+            return res.status(403).json({
+                status: "CHALLENGE_REQUIRED",
+                message: "Unusual transfer activity detected. A 6-digit verification code has been sent to your registered email.",
+                challengeId: challenge._id,
+                expiresInSeconds: 300,
                 riskScore: risk.riskScore,
                 riskLevel: risk.riskLevel,
-                reasons: risk.reasons,
-                evalTimeMs: risk.evalTimeMs
-            },
-            status: 'FLAGGED',
-            req
-        });
-
-        return res.status(403).json({
-            status: "CHALLENGE_REQUIRED",
-            message: "High-risk transfer pattern detected. Step-Up authentication required.",
-            riskScore: risk.riskScore,
-            riskLevel: risk.riskLevel,
-            reasons: risk.reasons,
-            requiresAIInvestigation: true
-        });
+                aiTypology: aiVerdict.typology,
+                aiReasoning: aiVerdict.reasoning,
+                reasons: risk.reasons
+            });
+        }
     }
 
-    const session = await mongoose.startSession();
-    session.startTransaction();
+    const result = await executeAtomicTransfer({
+        fromUserAccount,
+        toAccount,
+        numericAmount,
+        idempotencyKey,
+        remarks: safeRemarks,
+        ipAddress,
+        userAgent,
+        deviceId,
+        req
+    });
 
-    let transaction;
-
-    try {
-        
-        await accountModel.findOneAndUpdate(
-            { _id: fromAccount },
-            { $set: { lastTransactionAt: new Date() } },
-            { session }
-        );
-
-        
-        const startOfToday = new Date();
-        startOfToday.setHours(0, 0, 0, 0);
-
-        const todaysDebits = await transactionModel.aggregate([
-            {
-                $match: {
-                    fromAccount: fromUserAccount._id,
-                    status: "COMPLETED",
-                    createdAt: { $gte: startOfToday }
-                }
-            },
-            {
-                $group: {
-                    _id: null,
-                    totalToday: { $sum: "$amount" }
-                }
-            }
-        ]).session(session);
-
-        const spentToday = todaysDebits[0]?.totalToday || 0;
-        const DAILY_LIMIT = 50000;
-
-        if (spentToday + numericAmount > DAILY_LIMIT) {
-            await session.abortTransaction();
-            session.endSession();
-            return res.status(400).json({
-                message: `Daily transfer limit exceeded. Max daily limit: ₹${DAILY_LIMIT}. Already spent today: ₹${spentToday}. Attempted: ₹${numericAmount}`
-            });
-        }
-
-        
-        const balance = await fromUserAccount.getBalance();
-        if (balance < numericAmount) {
-            await session.abortTransaction();
-            session.endSession();
-            return res.status(400).json({
-                message: `Insufficient balance. Current balance is ${balance}. Required amount is ${numericAmount}`
-            });
-        }
-
-        const [txn] = await transactionModel.create([{
-            fromAccount,
-            toAccount,
-            amount: numericAmount,
-            idempotencyKey,
-            status: "PENDING"
-        }], { session });
-
-        transaction = txn;
-
-        
-        await ledgerModel.create([{
-            account: toAccount,
-            amount: numericAmount,
-            transaction: transaction._id,
-            type: "CREDIT"
-        }], { session });
-
-        
-        await ledgerModel.create([{
-            account: fromAccount,
-            amount: numericAmount,
-            transaction: transaction._id,
-            type: "DEBIT"
-        }], { session });
-
-        transaction.status = "COMPLETED";
-        await transaction.save({ session });
-
-        await session.commitTransaction();
-        session.endSession();
-
-        
-        await auditService.logAudit({
-            user: req.user._id,
-            action: 'TRANSFER_SUCCESS',
-            account: fromAccount,
-            details: {
-                amount: numericAmount,
-                toAccount,
-                transactionId: transaction._id,
-                idempotencyKey
-            },
-            req
-        });
-
-    } catch (err) {
-        await session.abortTransaction();
-        session.endSession();
-
-        
-        if (err.code === 11000) {
-            const existingTxn = await transactionModel.findOne({ idempotencyKey });
-            return res.status(200).json({
-                message: "Transaction already processed (concurrent request handled)",
-                transaction: existingTxn
-            });
-        }
-
-        
-        await auditService.logAudit({
-            user: req.user._id,
-            action: 'TRANSFER_FAILED',
-            account: fromAccount,
-            details: {
-                amount: numericAmount,
-                toAccount,
-                error: err.message
-            },
-            status: 'FAILED',
-            req
-        });
-
-        return res.status(500).json({
-            message: "Transaction failed to process",
-            error: err.message
-        });
-    }
-
-    
-    try {
-        await emailService.sendTransactionEmail(
-            req.user.email,
-            req.user.name,
-            numericAmount,
-            toAccount
-        );
-    } catch (emailErr) {
-        console.error("Email notification error (non-blocking):", emailErr.message);
+    if (!result.ok) {
+        return res.status(result.statusCode).json(result.body);
     }
 
     return res.status(201).json({
         message: "Transaction completed successfully",
-        transaction,
+        transaction: result.transaction,
         risk: {
             score: risk.riskScore,
             level: risk.riskLevel,
-            evalTimeMs: risk.evalTimeMs
+            evalTimeMs: risk.evalTimeMs,
+            aiDecision: aiVerdict?.decision || "SKIPPED_CLEAN"
         }
+    });
+}
+
+/**
+ * Verifies the Step-Up Email OTP challenge and executes the ACID transfer atomically.
+ * Route: POST /api/v1/transactions/verify-challenge
+ */
+async function verifyChallengeAndExecute(req, res) {
+    const { challengeId, otp } = req.body;
+
+    if (!challengeId || !otp) {
+        return res.status(400).json({
+            message: "challengeId and otp are required"
+        });
+    }
+
+    if (!mongoose.isValidObjectId(challengeId)) {
+        return res.status(400).json({ message: "Invalid challengeId format" });
+    }
+
+    const challenge = await transferChallengeModel.findOne({
+        _id: challengeId,
+        user: req.user._id
+    });
+
+    if (!challenge) {
+        return res.status(404).json({
+            message: "Verification challenge not found or expired"
+        });
+    }
+
+    if (challenge.status !== "PENDING") {
+        return res.status(400).json({
+            message: `Challenge has already been marked as ${challenge.status}`
+        });
+    }
+
+    if (Date.now() > challenge.expiresAt.getTime()) {
+        challenge.status = "EXPIRED";
+        await challenge.save();
+        return res.status(410).json({
+            message: "Verification code has expired. Please initiate the transfer again."
+        });
+    }
+
+    if (challenge.attempts >= 3) {
+        challenge.status = "FAILED";
+        await challenge.save();
+        return res.status(429).json({
+            message: "Maximum OTP verification attempts exceeded. Please initiate a new transfer."
+        });
+    }
+
+    const submittedHash = crypto
+        .createHash("sha256")
+        .update(String(otp).trim())
+        .digest("hex");
+
+    const isOtpValid = crypto.timingSafeEqual(
+        Buffer.from(submittedHash, "hex"),
+        Buffer.from(challenge.otpHash, "hex")
+    );
+
+    if (!isOtpValid) {
+        challenge.attempts += 1;
+        if (challenge.attempts >= 3) {
+            challenge.status = "FAILED";
+        }
+        await challenge.save();
+
+        const remaining = Math.max(0, 3 - challenge.attempts);
+        return res.status(400).json({
+            message: remaining > 0
+                ? `Invalid OTP. ${remaining} attempt(s) remaining.`
+                : "Invalid OTP. Maximum attempts exceeded; challenge locked."
+        });
+    }
+
+    // Atomically claim PENDING -> VERIFIED to prevent concurrent double-execution
+    const claimed = await transferChallengeModel.findOneAndUpdate(
+        { _id: challenge._id, status: "PENDING" },
+        { $set: { status: "VERIFIED" } },
+        { new: true }
+    );
+
+    if (!claimed) {
+        return res.status(409).json({
+            message: "Challenge is already being processed or completed"
+        });
+    }
+
+    const fromUserAccount = await accountModel.findOne({
+        _id: challenge.fromAccount,
+        user: req.user._id
+    });
+    const toUserAccount = await accountModel.findById(challenge.toAccount);
+
+    if (!fromUserAccount || !toUserAccount) {
+        return res.status(404).json({
+            message: "Sender or receiver account no longer exists"
+        });
+    }
+
+    if (fromUserAccount.status !== "ACTIVE" || toUserAccount.status !== "ACTIVE") {
+        return res.status(400).json({
+            message: "Both sender and receiver accounts must be ACTIVE to complete transfer"
+        });
+    }
+
+    const result = await executeAtomicTransfer({
+        fromUserAccount,
+        toAccount: challenge.toAccount,
+        numericAmount: challenge.amount,
+        idempotencyKey: challenge.idempotencyKey,
+        remarks: challenge.remarks,
+        ipAddress: challenge.ipAddress,
+        userAgent: challenge.userAgent,
+        deviceId: challenge.deviceId,
+        req
+    });
+
+    if (!result.ok) {
+        return res.status(result.statusCode).json(result.body);
+    }
+
+    await auditService.logAudit({
+        user: req.user._id,
+        action: 'TRANSFER_CHALLENGE_VERIFIED',
+        account: challenge.fromAccount,
+        details: {
+            challengeId: challenge._id,
+            transactionId: result.transaction._id,
+            amount: challenge.amount,
+            toAccount: challenge.toAccount
+        },
+        status: 'SUCCESS',
+        req
+    });
+
+    return res.status(200).json({
+        message: "OTP verified and transaction completed successfully",
+        transaction: result.transaction
     });
 }
 
@@ -855,6 +1170,7 @@ async function reconcileLedger(req, res) {
 }
 module.exports = {
     createTransaction,
+    verifyChallengeAndExecute,
     createInitialFundsTransaction,
     createWithdrawalTransaction,
     getUserTransactions,

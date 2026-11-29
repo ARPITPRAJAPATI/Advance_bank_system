@@ -13,8 +13,12 @@ const auditLogSchema = new mongoose.Schema(
             enum: [
                 'TRANSFER_SUCCESS',
                 'TRANSFER_FAILED',
+                'TRANSFER_CHALLENGE_TRIGGERED',
+                'TRANSFER_CHALLENGE_VERIFIED',
+                'TRANSFER_DE_ESCALATED_BY_AI',
                 'WITHDRAWAL_SUCCESS',
                 'ACCOUNT_FROZEN',
+                'ACCOUNT_FROZEN_BY_AI',
                 'ACCOUNT_UNFROZEN',
                 'ACCOUNT_CLOSED',
                 'LOGIN_ATTEMPT',
@@ -41,7 +45,7 @@ const auditLogSchema = new mongoose.Schema(
         },
         status: {
             type: String,
-            enum: ['SUCCESS', 'FAILED', 'WARNING'],
+            enum: ['SUCCESS', 'FAILED', 'WARNING', 'FLAGGED', 'FROZEN'],
             default: 'SUCCESS'
         }
     },
