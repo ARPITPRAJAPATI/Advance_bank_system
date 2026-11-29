@@ -1,50 +1,50 @@
-const { Timestamp } = require('bson');
 const mongoose = require('mongoose');
-const bcrypt = require("bcryptjs")
+const bcrypt = require("bcryptjs");
 
 const userSchema = new mongoose.Schema({
-    email:{
-        type:String,
-        required: [true,"email is required for creating a user"],
+    email: {
+        type: String,
+        required: [true, "email is required for creating a user"],
         trim: true,
         lowercase: true,
-        match: [/^\S+@\S+\.\S+$/,"invalid email"],
-        unique: [true,"email already exist"]
+        match: [/^\S+@\S+\.\S+$/, "invalid email"],
+        unique: [true, "email already exist"]
     },
-    
-    name:{
+
+    name: {
         type: String,
-        required: [true,"name is required for creating an account"],
-        unique: true,
+        required: [true, "name is required for creating an account"],
+        trim: true
     },
 
     password: {
         type: String,
-        required: [true,"Password is required for creating an account"],
-        minlength: [6,"password should contain more than 6 chars"],
+        required: [true, "Password is required for creating an account"],
+        minlength: [6, "password should contain more than 6 chars"],
         select: false
     },
-    systemUser:{
+
+    systemUser: {
         type: Boolean,
-        default:false,
-        immutable:true
+        default: false,
+        immutable: true
     }
- },  { timestamp: true     
-})
+}, {
+    timestamps: true
+});
 
-userSchema.pre("save",async function (){
-    if(!this.isModified("password")){
-        return ;
+userSchema.pre("save", async function () {
+    if (!this.isModified("password")) {
+        return;
     }
-    const hash = await bcrypt.hash(this.password,10)
-    this.password = hash
-    return 
-})
+    const hash = await bcrypt.hash(this.password, 10);
+    this.password = hash;
+});
 
-userSchema.methods.comparePassword=async function (password){
-    return await bcrypt.compare(password,this.password)
-}
+userSchema.methods.comparePassword = async function (password) {
+    return await bcrypt.compare(password, this.password);
+};
 
-const userModel = mongoose.model("user",userSchema)
+const userModel = mongoose.model("user", userSchema);
 
 module.exports = userModel;

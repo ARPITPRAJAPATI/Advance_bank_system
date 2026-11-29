@@ -24,11 +24,13 @@ async function userRegisterController(req, res) {
                 status: "failed"
             })
         }
-        const isFirstUser = (await userModel.countDocuments({})) === 0;
         const user = await userModel.create({
-            email, password, name,
-            systemUser: isFirstUser
-        })
+            email,
+            password,
+            name,
+            // Never auto-promote public registrants; admins must be provisioned via seedAdmin script
+            systemUser: false
+        });
 
         const token = jwt.sign({
             userId: user._id,
@@ -53,9 +55,9 @@ async function userRegisterController(req, res) {
         }
     } catch (err) {
         console.error("Registration error:", err);
-        return res.status(400).json({
-            message: "Registration failed",
-            error: err.message
+        const isValidation = err.name === "ValidationError" || err.code === 11000;
+        return res.status(isValidation ? 400 : 500).json({
+            message: isValidation ? "Invalid registration details provided" : "Registration failed"
         });
     }
 }

@@ -1,7 +1,7 @@
 const mongoose = require('mongoose');
 const ledgerModel = require('./ledger.model');
-const crypto = require("crypto");
-const { $where } = require('./user.model');
+const { toPaise, fromPaise } = require('../utils/money');
+
 const accountSchema = new mongoose.Schema({
   user: {
     type: mongoose.Schema.Types.ObjectId,
@@ -22,16 +22,28 @@ const accountSchema = new mongoose.Schema({
     required: [true, "currency is required for creating account"],
     default: "INR"
   },
-
-}, { timestamps: true })
+  // Explicit version & timestamp fields so Mongoose strict mode does NOT strip write-locks
+  version: {
+    type: Number,
+    default: 0
+  },
+  lastTransactionAt: {
+    type: Date,
+    default: null
+  }
+}, { timestamps: true });
 
 accountSchema.index({
   user: 1,
   status: 1
-})
+});
 
-accountSchema.methods.getBalance = async function () {
-  const balanceData = await ledgerModel.aggregate([
+/**
+ * Computes exact account balance in INR using integer paise arithmetic.
+ * Accepts an optional Mongoose session so balance reads participate in transaction snapshot isolation.
+ */
+accountSchema.methods.getBalance = async function (session = null) {
+  const agg = ledgerModel.aggregate([
     {
       $match: { account: this._id }
     },
@@ -58,14 +70,19 @@ accountSchema.methods.getBalance = async function () {
         }
       }
     }
-  ])
+  ]);
 
-  const totalDebit = balanceData[0]?.totalDebit || 0
-  const totalCredit = balanceData[0]?.totalCredit || 0
+  if (session) {
+    agg.session(session);
+  }
 
-  return totalCredit - totalDebit
-}
+  const balanceData = await agg;
+  const debitPaise = toPaise(balanceData[0]?.totalDebit || 0);
+  const creditPaise = toPaise(balanceData[0]?.totalCredit || 0);
 
-const accountModel = mongoose.model("account", accountSchema)
+  return fromPaise(creditPaise - debitPaise);
+};
+
+const accountModel = mongoose.model("account", accountSchema);
 
 module.exports = accountModel;

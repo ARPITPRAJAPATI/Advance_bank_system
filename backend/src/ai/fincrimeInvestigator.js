@@ -1,10 +1,17 @@
 const Groq = require("groq-sdk");
 const transactionModel = require("../models/transaction.model");
 const { retrieveRelevantPolicies } = require("./policyRetriever");
+const { fromDecimal } = require("../utils/money");
 
-const groq = new Groq({
-    apiKey: process.env.GROQ_API_KEY
-});
+let groqClient = null;
+function getGroqClient() {
+    if (!groqClient) {
+        groqClient = new Groq({
+            apiKey: process.env.GROQ_API_KEY
+        });
+    }
+    return groqClient;
+}
 
 const MODEL = process.env.GROQ_MODEL || "openai/gpt-oss-120b";
 
@@ -55,7 +62,7 @@ async function getRecentInflow(accountId) {
         .select("amount createdAt")
         .lean();
 
-    const totalInflow = recentCredits.reduce((sum, t) => sum + t.amount, 0);
+    const totalInflow = recentCredits.reduce((sum, t) => sum + fromDecimal(t.amount), 0);
 
     return {
         lastHourCreditCount: recentCredits.length,
@@ -127,7 +134,7 @@ async function investigateTransferWithAI({
     };
 
     try {
-        const completion = await groq.chat.completions.create({
+        const completion = await getGroqClient().chat.completions.create({
             model: MODEL,
             messages: [
                 { role: "system", content: FINCRIME_SYSTEM_PROMPT },

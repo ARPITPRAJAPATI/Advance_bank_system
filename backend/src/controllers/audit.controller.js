@@ -40,9 +40,9 @@ async function getAuditLogsController(req, res) {
             }
         });
     } catch (err) {
+        console.error("Audit log fetch error:", err);
         return res.status(500).json({
-            message: "Failed to fetch audit logs",
-            error: err.message
+            message: "Failed to fetch audit logs"
         });
     }
 }

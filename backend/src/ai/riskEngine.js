@@ -1,5 +1,5 @@
 const transactionModel = require("../models/transaction.model");
-const auditLogModel = require("../models/auditLog.model");
+const { fromDecimal } = require("../utils/money");
 
 async function checkVelocityBurst(fromAccountId) {
     const tenMinutesAgo = new Date(Date.now() - 10 * 60 * 1000);
@@ -50,7 +50,7 @@ async function checkAmountZScore(fromAccountId, amount) {
         return { triggered: false, points: 0, reason: null };
     }
 
-    const amounts = history.map((t) => t.amount);
+    const amounts = history.map((t) => fromDecimal(t.amount));
     const mean = amounts.reduce((sum, val) => sum + val, 0) / amounts.length;
     const variance =
         amounts.reduce((sum, val) => sum + Math.pow(val - mean, 2), 0) / amounts.length;

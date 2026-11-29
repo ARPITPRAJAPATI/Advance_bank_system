@@ -1,5 +1,5 @@
 const mongoose = require('mongoose');
-const { type } = require('node:os');
+const { fromDecimal, toPaise } = require('../utils/money');
 
 const transactionSchema = new mongoose.Schema({
     fromAccount: {
@@ -23,9 +23,12 @@ const transactionSchema = new mongoose.Schema({
         default: "PENDING"
     },
     amount: {
-        type: Number,
+        type: mongoose.Schema.Types.Decimal128,
         required: [true, "Transaction must have an amount"],
-        min: [0, "Transaction amount must be greater than 0"]
+        validate: {
+            validator: (val) => toPaise(val) > 0,
+            message: "Transaction amount must be greater than 0"
+        }
     },
     idempotencyKey: {
         type: String,
@@ -56,14 +59,32 @@ const transactionSchema = new mongoose.Schema({
         maxlength: [128, "Device ID cannot exceed 128 characters"],
         default: "UNKNOWN"
     }
+}, {
+    timestamps: true,
+    toJSON: {
+        transform: (_doc, ret) => {
+            if (ret.amount !== undefined && ret.amount !== null) {
+                ret.amount = fromDecimal(ret.amount);
+            }
+            return ret;
+        }
+    },
+    toObject: {
+        transform: (_doc, ret) => {
+            if (ret.amount !== undefined && ret.amount !== null) {
+                ret.amount = fromDecimal(ret.amount);
+            }
+            return ret;
+        }
+    }
+});
 
-}, { timestamps: true })
 // Compound Index 1: Optimizes Velocity Burst and 30-day Z-Score queries
 transactionSchema.index({ fromAccount: 1, status: 1, createdAt: -1 });
 
 // Compound Index 2: Optimizes New Beneficiary lookup (pair search)
 transactionSchema.index({ fromAccount: 1, toAccount: 1, status: 1 });
 
-const transactionModel = mongoose.model("transaction", transactionSchema)
+const transactionModel = mongoose.model("transaction", transactionSchema);
 
 module.exports = transactionModel;

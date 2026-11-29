@@ -1,6 +1,7 @@
 const transactionModel = require("../models/transaction.model")
 const ledgerModel = require("../models/ledger.model")
 const accountModel = require("../models/account.model")
+const userModel = require("../models/user.model")
 const emailService = require("../services/email.service")
 const auditService = require("../services/audit.service")
 const mongoose = require("mongoose")
@@ -8,6 +9,7 @@ const crypto = require("crypto")
 const transferChallengeModel = require("../models/transferChallenge.model")
 const { evaluateTransferRisk } = require("../ai/riskEngine")
 const { investigateTransferWithAI } = require("../ai/fincrimeInvestigator")
+const { parsePositiveMoneyInput, toPaise, fromPaise, toDecimal128, fromDecimal } = require("../utils/money")
 
 /**
  * Extracts normalized network and device metadata from an incoming Express request.
@@ -40,15 +42,18 @@ async function executeAtomicTransfer({
     req
 }) {
     const fromAccount = fromUserAccount._id;
+    const transferPaise = toPaise(numericAmount);
+    const amountDecimal = toDecimal128(transferPaise);
     const session = await mongoose.startSession();
     session.startTransaction();
 
     let transaction;
 
     try {
+        // Real MongoDB write-lock on the sender account document ($inc version exists in schema)
         await accountModel.findOneAndUpdate(
             { _id: fromAccount },
-            { $set: { lastTransactionAt: new Date() } },
+            { $inc: { version: 1 }, $set: { lastTransactionAt: new Date() } },
             { session }
         );
 
@@ -71,23 +76,23 @@ async function executeAtomicTransfer({
             }
         ]).session(session);
 
-        const spentToday = todaysDebits[0]?.totalToday || 0;
-        const DAILY_LIMIT = 50000;
+        const spentTodayPaise = toPaise(todaysDebits[0]?.totalToday || 0);
+        const DAILY_LIMIT_PAISE = 50000 * 100;
 
-        if (spentToday + numericAmount > DAILY_LIMIT) {
+        if (spentTodayPaise + transferPaise > DAILY_LIMIT_PAISE) {
             await session.abortTransaction();
             session.endSession();
             return {
                 ok: false,
                 statusCode: 400,
                 body: {
-                    message: `Daily transfer limit exceeded. Max daily limit: ₹${DAILY_LIMIT}. Already spent today: ₹${spentToday}. Attempted: ₹${numericAmount}`
+                    message: `Daily transfer limit exceeded. Max daily limit: ₹${fromPaise(DAILY_LIMIT_PAISE)}. Already spent today: ₹${fromPaise(spentTodayPaise)}. Attempted: ₹${numericAmount}`
                 }
             };
         }
 
-        const balance = await fromUserAccount.getBalance();
-        if (balance < numericAmount) {
+        const balance = await fromUserAccount.getBalance(session);
+        if (toPaise(balance) < transferPaise) {
             await session.abortTransaction();
             session.endSession();
             return {
@@ -102,7 +107,7 @@ async function executeAtomicTransfer({
         const [txn] = await transactionModel.create([{
             fromAccount,
             toAccount,
-            amount: numericAmount,
+            amount: amountDecimal,
             idempotencyKey,
             remarks,
             ipAddress,
@@ -115,14 +120,14 @@ async function executeAtomicTransfer({
 
         await ledgerModel.create([{
             account: toAccount,
-            amount: numericAmount,
+            amount: amountDecimal,
             transaction: transaction._id,
             type: "CREDIT"
         }], { session });
 
         await ledgerModel.create([{
             account: fromAccount,
-            amount: numericAmount,
+            amount: amountDecimal,
             transaction: transaction._id,
             type: "DEBIT"
         }], { session });
@@ -162,6 +167,7 @@ async function executeAtomicTransfer({
             };
         }
 
+        console.error("Atomic transfer failed:", err);
         await auditService.logAudit({
             user: req.user._id,
             action: 'TRANSFER_FAILED',
@@ -179,8 +185,7 @@ async function executeAtomicTransfer({
             ok: false,
             statusCode: 500,
             body: {
-                message: "Transaction failed to process",
-                error: err.message
+                message: "Transaction failed to process"
             }
         };
     }
@@ -212,12 +217,13 @@ async function createTransaction(req, res) {
     }
 
     
-    const numericAmount = Number(amount);
-    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+    const parsedMoney = parsePositiveMoneyInput(amount);
+    if (!parsedMoney.valid) {
         return res.status(400).json({
-            message: "Amount must be a valid positive number greater than 0"
+            message: parsedMoney.message
         });
     }
+    const numericAmount = parsedMoney.rupees;
 
     
     if (fromAccount.toString() === toAccount.toString()) {
@@ -254,7 +260,7 @@ async function createTransaction(req, res) {
         const isMatching =
             isTransactonAlreadyExists.fromAccount.toString() === fromAccount.toString() &&
             isTransactonAlreadyExists.toAccount.toString() === toAccount.toString() &&
-            isTransactonAlreadyExists.amount === numericAmount;
+            toPaise(isTransactonAlreadyExists.amount) === parsedMoney.paise;
 
         if (!isMatching) {
             return res.status(409).json({
@@ -288,7 +294,7 @@ async function createTransaction(req, res) {
 
     // Pre-flight balance check before starting database write session
     const preFlightBalance = await fromUserAccount.getBalance();
-    if (preFlightBalance < numericAmount) {
+    if (toPaise(preFlightBalance) < parsedMoney.paise) {
         return res.status(400).json({
             message: `Insufficient balance. Current balance is ${preFlightBalance}. Required amount is ${numericAmount}`
         });
@@ -617,12 +623,13 @@ async function createInitialFundsTransaction(req, res) {
     }
 
     
-    const numericAmount = Number(amount);
-    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+    const parsedMoney = parsePositiveMoneyInput(amount);
+    if (!parsedMoney.valid) {
         return res.status(400).json({
-            message: "Amount must be a valid positive number greater than 0"
+            message: parsedMoney.message
         });
     }
+    const numericAmount = parsedMoney.rupees;
 
     const existing = await transactionModel.findOne({ idempotencyKey });
     if (existing) {
@@ -646,6 +653,8 @@ async function createInitialFundsTransaction(req, res) {
         return res.status(400).json({ message: "System liquidity account not found" });
     }
 
+    const amountDecimal = toDecimal128(parsedMoney.paise);
+
     const session = await mongoose.startSession();
 
     try {
@@ -654,21 +663,21 @@ async function createInitialFundsTransaction(req, res) {
         const [txn] = await transactionModel.create([{
             fromAccount: fromUserAccount._id,
             toAccount,
-            amount: numericAmount,
+            amount: amountDecimal,
             idempotencyKey,
             status: "PENDING"
         }], { session });
 
         await ledgerModel.create([{
             account: fromUserAccount._id,
-            amount: numericAmount,
+            amount: amountDecimal,
             transaction: txn._id,
             type: "DEBIT"
         }], { session });
 
         await ledgerModel.create([{
             account: toAccount,
-            amount: numericAmount,
+            amount: amountDecimal,
             transaction: txn._id,
             type: "CREDIT"
         }], { session });
@@ -696,9 +705,9 @@ async function createInitialFundsTransaction(req, res) {
             });
         }
 
+        console.error("Initial funds transaction failed:", err);
         return res.status(500).json({
-            message: "Transaction failed",
-            error: err.message
+            message: "Transaction failed"
         });
     }
 }
@@ -712,12 +721,13 @@ async function createWithdrawalTransaction(req, res) {
         });
     }
 
-    const numericAmount = Number(amount);
-    if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
+    const parsedMoney = parsePositiveMoneyInput(amount);
+    if (!parsedMoney.valid) {
         return res.status(400).json({
-            message: "Amount must be a valid positive number greater than 0"
+            message: parsedMoney.message
         });
     }
+    const numericAmount = parsedMoney.rupees;
 
     const userAccount = await accountModel.findOne({
         _id: fromAccount,
@@ -738,10 +748,9 @@ async function createWithdrawalTransaction(req, res) {
 
     const existing = await transactionModel.findOne({ idempotencyKey });
     if (existing) {
-        
         const isMatching =
             existing.fromAccount.toString() === userAccount._id.toString() &&
-            existing.amount === numericAmount;
+            toPaise(existing.amount) === parsedMoney.paise;
 
         if (!isMatching) {
             return res.status(409).json({
@@ -755,10 +764,10 @@ async function createWithdrawalTransaction(req, res) {
         });
     }
 
-    const systemAccount = await accountModel.findOne().populate({
-        path: 'user',
-        match: { systemUser: true }
-    });
+    const systemUser = await userModel.findOne({ systemUser: true }).select("_id");
+    const systemAccount = systemUser
+        ? await accountModel.findOne({ user: systemUser._id })
+        : null;
 
     if (!systemAccount) {
         return res.status(500).json({
@@ -766,22 +775,20 @@ async function createWithdrawalTransaction(req, res) {
         });
     }
 
-    
+    const amountDecimal = toDecimal128(parsedMoney.paise);
     const session = await mongoose.startSession();
     session.startTransaction();
 
     let transaction;
     try {
-        
         await accountModel.findOneAndUpdate(
             { _id: userAccount._id },
-            { $set: { lastTransactionAt: new Date() } },
+            { $inc: { version: 1 }, $set: { lastTransactionAt: new Date() } },
             { session }
         );
 
-        
-        const balance = await userAccount.getBalance();
-        if (balance < numericAmount) {
+        const balance = await userAccount.getBalance(session);
+        if (toPaise(balance) < parsedMoney.paise) {
             await session.abortTransaction();
             session.endSession();
             return res.status(400).json({
@@ -792,7 +799,7 @@ async function createWithdrawalTransaction(req, res) {
         const [txn] = await transactionModel.create([{
             fromAccount: userAccount._id,
             toAccount: systemAccount._id,
-            amount: numericAmount,
+            amount: amountDecimal,
             idempotencyKey,
             status: "PENDING"
         }], { session });
@@ -801,14 +808,14 @@ async function createWithdrawalTransaction(req, res) {
 
         await ledgerModel.create([{
             account: userAccount._id,
-            amount: numericAmount,
+            amount: amountDecimal,
             transaction: transaction._id,
             type: "DEBIT"
         }], { session });
 
         await ledgerModel.create([{
             account: systemAccount._id,
-            amount: numericAmount,
+            amount: amountDecimal,
             transaction: transaction._id,
             type: "CREDIT"
         }], { session });
@@ -819,7 +826,6 @@ async function createWithdrawalTransaction(req, res) {
         await session.commitTransaction();
         session.endSession();
 
-        
         await auditService.logAudit({
             user: req.user._id,
             action: 'WITHDRAWAL_SUCCESS',
@@ -844,7 +850,7 @@ async function createWithdrawalTransaction(req, res) {
             });
         }
 
-        
+        console.error("Withdrawal failed:", err);
         await auditService.logAudit({
             user: req.user._id,
             action: 'TRANSFER_FAILED',
@@ -859,8 +865,7 @@ async function createWithdrawalTransaction(req, res) {
         });
 
         return res.status(500).json({
-            message: "Withdrawal failed to process",
-            error: err.message
+            message: "Withdrawal failed to process"
         });
     }
 
@@ -959,9 +964,9 @@ async function getUserTransactions(req, res) {
         });
 
     } catch (err) {
+        console.error("Failed to fetch transactions:", err);
         return res.status(500).json({
-            message: "Failed to fetch transactions",
-            error: err.message
+            message: "Failed to fetch transactions"
         });
     }
 }
@@ -1004,9 +1009,9 @@ async function getTransactionById(req, res) {
         });
 
     } catch (err) {
+        console.error("Failed to fetch transaction details:", err);
         return res.status(500).json({
-            message: "Failed to fetch transaction details",
-            error: err.message
+            message: "Failed to fetch transaction details"
         });
     }
 }
@@ -1053,9 +1058,11 @@ async function getMonthlyAnalytics(req, res) {
             }
         ]);
 
-        const totalCredit = analytics[0]?.totalCredit || 0;
-        const totalDebit = analytics[0]?.totalDebit || 0;
-        const netSavings = totalCredit - totalDebit;
+        const creditPaise = toPaise(analytics[0]?.totalCredit || 0);
+        const debitPaise = toPaise(analytics[0]?.totalDebit || 0);
+        const totalCredit = fromPaise(creditPaise);
+        const totalDebit = fromPaise(debitPaise);
+        const netSavings = fromPaise(creditPaise - debitPaise);
         const count = analytics[0]?.transactionCount || 0;
 
         return res.status(200).json({
@@ -1075,9 +1082,9 @@ async function getMonthlyAnalytics(req, res) {
         });
 
     } catch (err) {
+        console.error("Monthly analytics error:", err);
         return res.status(500).json({
-            message: "Failed to generate monthly analytics",
-            error: err.message
+            message: "Failed to generate monthly analytics"
         });
     }
 }
@@ -1137,11 +1144,11 @@ async function reconcileLedger(req, res) {
             ])
         ]);
 
-        const totalCredits = globalAudit[0]?.totalSystemCredits || 0;
-        const totalDebits = globalAudit[0]?.totalSystemDebits || 0;
-        const globalDiscrepancy = totalCredits - totalDebits;
+        const totalCreditsPaise = toPaise(globalAudit[0]?.totalSystemCredits || 0);
+        const totalDebitsPaise = toPaise(globalAudit[0]?.totalSystemDebits || 0);
+        const globalDiscrepancyPaise = totalCreditsPaise - totalDebitsPaise;
 
-        const isGloballyBalanced = globalDiscrepancy === 0;
+        const isGloballyBalanced = globalDiscrepancyPaise === 0;
         const hasNoUnbalancedTxns = unbalancedTransactions.length === 0;
         const isFullyAudited = isGloballyBalanced && hasNoUnbalancedTxns;
 
@@ -1150,21 +1157,26 @@ async function reconcileLedger(req, res) {
             isBalanced: isFullyAudited,
             status: isFullyAudited ? "AUDIT_PASSED" : "AUDIT_FAILED_INTEGRITY_COMPROMISED",
             macroAudit: {
-                totalSystemCredits: totalCredits,
-                totalSystemDebits: totalDebits,
-                discrepancy: globalDiscrepancy,
+                totalSystemCredits: fromPaise(totalCreditsPaise),
+                totalSystemDebits: fromPaise(totalDebitsPaise),
+                discrepancy: fromPaise(globalDiscrepancyPaise),
                 totalLedgerEntries: globalAudit[0]?.totalLedgerEntries || 0
             },
             microAudit: {
                 corruptTransactionsFound: unbalancedTransactions.length,
-                unbalancedTransactions
+                unbalancedTransactions: unbalancedTransactions.map((t) => ({
+                    ...t,
+                    totalCredits: fromDecimal(t.totalCredits),
+                    totalDebits: fromDecimal(t.totalDebits),
+                    discrepancy: fromDecimal(t.discrepancy)
+                }))
             }
         });
 
     } catch (err) {
+        console.error("Ledger reconciliation audit failed:", err);
         return res.status(500).json({
-            message: "Ledger reconciliation audit failed",
-            error: err.message
+            message: "Ledger reconciliation audit failed"
         });
     }
 }

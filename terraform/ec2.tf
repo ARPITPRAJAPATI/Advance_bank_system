@@ -33,11 +33,11 @@ resource "aws_security_group" "ec2_sg" {
   vpc_id      = aws_default_vpc.default.id
 
   ingress {
-    description = "Allow SSH"
+    description = "Allow SSH from restricted operator CIDR"
     from_port   = 22
     to_port     = 22
     protocol    = "tcp"
-    cidr_blocks = ["0.0.0.0/0"]
+    cidr_blocks = var.ssh_allowed_cidr
   }
 
   ingress {

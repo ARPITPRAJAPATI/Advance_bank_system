@@ -1,12 +1,13 @@
 const express = require("express");
 const authMiddleware = require("../middleware/auth.middleware");
 const transactionController = require("../controllers/transaction.controller");
+const { transactionRateLimiter } = require("../middleware/rateLimit.middleware");
 
 const transactionRouter = express.Router();
 
-transactionRouter.post("/", authMiddleware.authMiddleware, transactionController.createTransaction);
-transactionRouter.post("/verify-challenge", authMiddleware.authMiddleware, transactionController.verifyChallengeAndExecute);
-transactionRouter.post("/withdraw", authMiddleware.authMiddleware, transactionController.createWithdrawalTransaction);
+transactionRouter.post("/", authMiddleware.authMiddleware, transactionRateLimiter, transactionController.createTransaction);
+transactionRouter.post("/verify-challenge", authMiddleware.authMiddleware, transactionRateLimiter, transactionController.verifyChallengeAndExecute);
+transactionRouter.post("/withdraw", authMiddleware.authMiddleware, transactionRateLimiter, transactionController.createWithdrawalTransaction);
 transactionRouter.get("/my-transactions", authMiddleware.authMiddleware, transactionController.getUserTransactions);
 
 transactionRouter.post(

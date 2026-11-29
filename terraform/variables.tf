@@ -27,3 +27,14 @@ variable "public_key_path" {
   type        = string
   default     = "~/.ssh/id_rsa.pub"
 }
+
+variable "ssh_allowed_cidr" {
+  description = "CIDR block(s) allowed to SSH into EC2 (restrict to operator IP, e.g. [\"203.0.113.10/32\"])"
+  type        = list(string)
+  default     = ["127.0.0.1/32"]
+
+  validation {
+    condition     = !contains(var.ssh_allowed_cidr, "0.0.0.0/0")
+    error_message = "ssh_allowed_cidr must not be open to 0.0.0.0/0. Provide your specific IP/32 CIDR."
+  }
+}

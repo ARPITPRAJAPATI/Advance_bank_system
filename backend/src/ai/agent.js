@@ -1,9 +1,15 @@
 const Groq = require("groq-sdk");
 const { toolsSchema, executeToolCall } = require("./tools");
 
-const groq = new Groq({
-    apiKey: process.env.GROQ_API_KEY
-});
+let groqClient = null;
+function getGroqClient() {
+    if (!groqClient) {
+        groqClient = new Groq({
+            apiKey: process.env.GROQ_API_KEY
+        });
+    }
+    return groqClient;
+}
 
 const MODEL = process.env.GROQ_MODEL || "openai/gpt-oss-120b";
 
@@ -18,11 +24,32 @@ Your core operational principles:
 5. TONE: Courteous, concise, modern, and financially sound. Support both English and Hinglish seamlessly.
 `;
 
+/**
+ * Strips untrusted roles (system, tool, function) and arbitrary tool_call metadata
+ * from client-supplied conversation history to prevent role-injection attacks.
+ */
+function sanitizeConversationHistory(conversationHistory) {
+    if (!Array.isArray(conversationHistory)) return [];
+    const safe = [];
+    for (const item of conversationHistory.slice(-10)) {
+        if (!item || typeof item !== "object") continue;
+        if (item.role !== "user" && item.role !== "assistant") continue;
+        if (typeof item.content !== "string") continue;
+        const trimmed = item.content.trim();
+        if (!trimmed) continue;
+        safe.push({
+            role: item.role,
+            content: trimmed.slice(0, 2000)
+        });
+    }
+    return safe;
+}
+
 async function runBankingAgent(userMessage, conversationHistory = [], user) {
-    
+    const safeHistory = sanitizeConversationHistory(conversationHistory);
     const messages = [
         { role: "system", content: BANKING_SYSTEM_PROMPT },
-        ...conversationHistory.slice(-10), 
+        ...safeHistory,
         { role: "user", content: userMessage }
     ];
 
@@ -34,7 +61,7 @@ async function runBankingAgent(userMessage, conversationHistory = [], user) {
         turns++;
 
         
-        const completion = await groq.chat.completions.create({
+        const completion = await getGroqClient().chat.completions.create({
             model: MODEL,
             messages,
             tools: toolsSchema,
@@ -98,5 +125,6 @@ async function runBankingAgent(userMessage, conversationHistory = [], user) {
 
 module.exports = {
     runBankingAgent,
+    sanitizeConversationHistory,
     BANKING_SYSTEM_PROMPT
 };

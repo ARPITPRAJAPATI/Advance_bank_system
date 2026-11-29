@@ -1,4 +1,5 @@
-const crypto = require("crypto");
+const { signPayload } = require("../utils/hmac");
+const { parsePositiveMoneyInput, toPaise, fromPaise, fromDecimal } = require("../utils/money");
 const accountModel = require("../models/account.model");
 const transactionModel = require("../models/transaction.model");
 const ledgerModel = require("../models/ledger.model");
@@ -155,15 +156,17 @@ async function executeToolCall(name, args, user) {
                 }
             ]);
 
-            const credit = analytics[0]?.totalCredit || 0;
-            const debit = analytics[0]?.totalDebit || 0;
+            const creditPaise = toPaise(analytics[0]?.totalCredit || 0);
+            const debitPaise = toPaise(analytics[0]?.totalDebit || 0);
+            const credit = fromPaise(creditPaise);
+            const debit = fromPaise(debitPaise);
             return {
                 period: `${currentMonth + 1}/${currentYear}`,
                 totalIncome: credit,
                 totalExpenses: debit,
-                netSavings: credit - debit,
+                netSavings: fromPaise(creditPaise - debitPaise),
                 totalTransactions: analytics[0]?.count || 0,
-                health: credit >= debit ? "SURPLUS (Savings positive)" : "DEFICIT (Expenses exceed income)"
+                health: creditPaise >= debitPaise ? "SURPLUS (Savings positive)" : "DEFICIT (Expenses exceed income)"
             };
         }
 
@@ -188,7 +191,7 @@ async function executeToolCall(name, args, user) {
                 count: transactions.length,
                 transactions: transactions.map(t => ({
                     id: t._id,
-                    amount: t.amount,
+                    amount: fromDecimal(t.amount),
                     status: t.status,
                     createdAt: t.createdAt,
                     type: accountIds.some(id => id.equals(t.fromAccount?._id)) ? "DEBIT" : "CREDIT"
@@ -197,10 +200,11 @@ async function executeToolCall(name, args, user) {
         }
 
         case "prepare_transfer": {
-            const numericAmount = Number(args.amount);
-            if (!Number.isFinite(numericAmount) || numericAmount <= 0) {
-                return { error: "Transfer amount must be a positive number greater than 0." };
+            const parsedMoney = parsePositiveMoneyInput(args.amount);
+            if (!parsedMoney.valid) {
+                return { error: parsedMoney.message };
             }
+            const numericAmount = parsedMoney.rupees;
 
             const fromAccount = await accountModel.findOne({ _id: args.fromAccount, user: user._id });
             if (!fromAccount) return { error: "Sender account not found or does not belong to you." };
@@ -210,24 +214,19 @@ async function executeToolCall(name, args, user) {
             if (!toAccount) return { error: "Recipient account not found in KubePay." };
 
             const balance = await fromAccount.getBalance();
-            if (balance < numericAmount) {
+            const balancePaise = toPaise(balance);
+            if (balancePaise < parsedMoney.paise) {
                 return { error: `Insufficient balance. Available: ₹${balance}, Required: ₹${numericAmount}` };
             }
 
-            
             const payload = {
                 fromAccount: fromAccount._id.toString(),
                 toAccount: toAccount._id.toString(),
                 amount: numericAmount,
-                expiresAt: Date.now() + 5 * 60 * 1000 
+                expiresAt: Date.now() + 5 * 60 * 1000
             };
 
-            const payloadStr = JSON.stringify(payload);
-            const signature = crypto
-                .createHmac("sha256", process.env.JWT_SECRET)
-                .update(payloadStr)
-                .digest("hex");
-
+            const signature = signPayload(payload);
             const confirmationToken = Buffer.from(JSON.stringify({ payload, signature })).toString("base64");
 
             return {
@@ -239,7 +238,7 @@ async function executeToolCall(name, args, user) {
                     recipientName: toAccount.user?.name,
                     amount: numericAmount,
                     fee: 0,
-                    availableBalanceAfter: balance - numericAmount
+                    availableBalanceAfter: fromPaise(balancePaise - parsedMoney.paise)
                 },
                 confirmationToken
             };
