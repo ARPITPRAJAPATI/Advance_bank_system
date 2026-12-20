@@ -1,52 +1,52 @@
-### KubePay — AI Financial Copilot & Cryptographic HITL Architecture
+### KubePay — AI FinCrime Triage, Vector RAG & Copilot HITL Architecture
 
 ```mermaid
 %%{init: {'flowchart': {'nodeSpacing': 24, 'rankSpacing': 34, 'padding': 10}}}%%
 graph LR
 
-  U1["[1] 👤 Transfer Intent<br/>'Rahul ko ₹5000 bhej do'<br/>English / Hinglish Input"]
-  U2["[2] 📊 Analytics Query<br/>'Is mahine kitna kharch?'<br/>Balance & History Check"]
-  U3["[3] 🚨 Fraud / Threat Msg<br/>Prompt Injection OR<br/>'Freeze my account!'"]
+  I1["[1] 💳 Transfer Request<br/>POST /api/transactions/<br/>remarks · x-device-id"]
+  I2["[2] 💬 Copilot Chat UI<br/>POST /api/ai/chat<br/>AiCopilotDrawer Query"]
+  I3["[3] 🛡️ Input Guardrails<br/>Rate Limit · Sanitize History<br/>Remarks = Untrusted Data"]
 
-  A2["[4] 📨 POST /api/ai/chat<br/>JWT Auth Middleware<br/>Last 10 History Turns"]
-  G2["[6] ⚡ Groq LPU Setup<br/>openai/gpt-oss-120b<br/>Temp: 0.2 (Deterministic)"]
-  S2["[5] 📋 System Guardrails<br/>Zero Hallucination Rule<br/>Reject Prompt Injections"]
+  T0["[4] ⚡ Tier-0 Risk Engine<br/>Velocity · Z-Score · NewPayee<br/>Drain · IP/Device (<5ms)"]
+  AG["[5] 🔄 Copilot ReAct Loop<br/>openai/gpt-oss-120b<br/>Temp 0.2 · Max 5 Turns"]
+  TL["[6] 🛠️ 5 Copilot Tools<br/>balance · analytics · txns<br/>freeze · prepare_transfer"]
 
-  R3["[7] 🔄 ReAct Agent Loop<br/>Reason → Act → Observe<br/>Capped at MAX 5 Turns"]
-  ID3["[8] 🛡️ IDOR + Validation<br/>Account { _id, userId }<br/>ACTIVE & Funds Check"]
+  CG["[7] ✅ Clean Gate (Score <40)<br/>Skip LLM · ₹0 AI Cost<br/>98% Direct Settlement"]
+  RAG["[8] 📚 Policy Vector RAG<br/>In-Memory Cosine VSM<br/>Top-2 RBI Rules (<1ms)"]
+  T1["[9] 🧠 Tier-1 Investigator<br/>Groq JSON (Temp 0.1)<br/>Inflow · Remarks · SAR"]
+  HITL["[10] 🔐 HMAC HITL Gate<br/>Separate HMAC_SECRET<br/>timingSafeEqual · /approve"]
 
-  T4a["[9] 🔍 get_balance<br/>Live Ledger ΣCR − ΣDR"]
-  T4b["[10] 📊 monthly_analytics<br/>MongoDB $group Pipeline<br/>SURPLUS / DEFICIT"]
-  T4c["[11] 📋 recent_transactions<br/>Filter DEBIT / CREDIT<br/>Max 20 Populated"]
-  T4d["[12] 💳 prepare_transfer<br/>⛔ NO Direct Debit!<br/>Sign 5m HMAC Token"]
-  T4e["[13] 🚨 emergency_freeze<br/>Autonomous Fraud Lock<br/>Sets status = FROZEN"]
+  DEC["[11] ⚖️ AI Triage Decision<br/>DE_ESCALATE | FREEZE<br/>Fail-Safe → CHALLENGE"]
+  OTP["[12] 📧 Step-Up Email OTP<br/>SHA-256 · 5m TTL · 3 Tries<br/>POST /verify-challenge"]
+  FRZ["[13] 🧊 Account Freeze Guard<br/>EMERGENCY_FREEZE → FROZEN<br/>AuditLog SAR Capture"]
 
-  H5a["[14] 👁️ Human Modal Review<br/>Show Recipient & ₹Amt<br/>User Clicks Approve"]
-  H5b["[15] 🔐 /approve-transfer<br/>HMAC (403) · TTL (410)<br/>ai_tx_* Idempotency"]
-  DB5[("[16] 🍃 MongoDB + ACID Tx<br/>accounts · transactions<br/>DEBIT + CREDIT Ledger")]
+  ACID["[14] ⚙️ Shared ACID Engine<br/>$inc version Lock · Paise<br/>Decimal128 · ₹50k Cap"]
+  DB[("[15] 🍃 MongoDB Atlas<br/>transactions · ledger<br/>challenges · auditLog")]
 
-  U1 --> A2 --> R3
-  U2 --> G2 --> R3
-  U3 --> S2 --> R3
-  R3 --> ID3
-  R3 --> T4a --> DB5
-  R3 --> T4b --> DB5
-  R3 --> T4c --> DB5
-  ID3 --> T4d --> H5a --> DB5
-  T4d --> H5b --> DB5
-  ID3 --> T4e --> DB5
+  I1 --> T0
+  I3 --> T0
+  I2 --> AG
+  I3 --> AG
+  T0 -->|"< 40"| CG --> ACID
+  T0 -->|">= 40"| RAG --> T1 --> DEC
+  AG --> TL --> HITL
+  HITL -->|"Tier-0+1 Check"| ACID
+  DEC -->|"DE_ESCALATE"| ACID
+  DEC -->|"CHALLENGE"| OTP --> ACID
+  DEC -->|"FREEZE"| FRZ --> DB
+  TL --> DB
+  ACID --> DB
 
-  classDef usr fill:#0369a1,stroke:#0284c7,color:#fff
+  classDef inp fill:#0369a1,stroke:#0284c7,color:#fff
+  classDef gate fill:#1e293b,stroke:#64748b,color:#f8fafc
   classDef ai fill:#9f1239,stroke:#e11d48,color:#fff
-  classDef tool fill:#1e293b,stroke:#64748b,color:#f8fafc
-  classDef act fill:#5b21b6,stroke:#7c3aed,color:#fff
   classDef hitl fill:#92400e,stroke:#f59e0b,color:#fff
   classDef db fill:#065f46,stroke:#10b981,color:#fff
 
-  class U1,U2,A2 usr
-  class U3,S2,G2,R3 ai
-  class ID3,T4a,T4b,T4c tool
-  class T4d,T4e act
-  class H5a,H5b hitl
-  class DB5 db
+  class I1,I2,I3 inp
+  class T0,CG,TL gate
+  class AG,RAG,T1,DEC,FRZ ai
+  class OTP,HITL hitl
+  class ACID,DB db
 ```
