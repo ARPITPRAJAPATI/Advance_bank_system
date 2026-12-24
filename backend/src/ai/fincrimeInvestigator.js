@@ -97,7 +97,9 @@ async function investigateTransferWithAI({
     const drainPct = currentBalance > 0 ? ((amount / currentBalance) * 100).toFixed(0) : 0;
     const inflowHint = recentInflow.hasRapidInflow ? "rapid inflow pass-through mule layering" : "";
     const riskQueryText = `${reasons.join(" ")} ${remarks} ${inflowHint} amount ${amount} drain ${drainPct}%`;
-    const matchedPolicies = retrieveRelevantPolicies(riskQueryText, 2);
+    const matchedPolicies = retrieveRelevantPolicies(riskQueryText, 3, {
+        includeExceptions: true
+    });
 
     // 3. Prepare Enriched Forensic Dossier
     const investigationDossier = {
@@ -162,7 +164,9 @@ async function investigateTransferWithAI({
             confidence: 1.0,
             typology: "AI_FALLBACK_STEP_UP",
             reasoning: `AI investigation service unavailable (${err.message}). Defaulting to Step-Up OTP challenge for account safety.`,
-            violatedPolicies: matchedPolicies.map((p) => p.id),
+            violatedPolicies: matchedPolicies
+                .filter((p) => p.action !== "DE_ESCALATE_ALLOW")
+                .map((p) => p.id),
             sarDraft: {
                 isReportable: false,
                 riskSeverity: "HIGH",

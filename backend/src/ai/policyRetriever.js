@@ -104,9 +104,11 @@ const INDEXED_POLICIES = RBI_POLICY_CHUNKS.map((chunk) => ({
  *
  * @param {string} query - Risk description (e.g. "high velocity burst with balance drain")
  * @param {number} topK - Number of top relevant policies to return (default: 2)
+ * @param {Object} [options]
+ * @param {boolean} [options.includeExceptions=false] - Always append benign exception rules not already in top-K
  * @returns {Array<Object>} Ranked policies with similarity score
  */
-function retrieveRelevantPolicies(query, topK = 2) {
+function retrieveRelevantPolicies(query, topK = 2, { includeExceptions = false } = {}) {
     const queryVector = getVector(query);
 
     const scored = INDEXED_POLICIES.map((policy) => {
@@ -124,7 +126,19 @@ function retrieveRelevantPolicies(query, topK = 2) {
     // Sort descending by highest cosine similarity
     scored.sort((a, b) => b.similarityScore - a.similarityScore);
 
-    return scored.slice(0, topK);
+    const topMatches = scored.slice(0, topK);
+
+    if (!includeExceptions) {
+        return topMatches;
+    }
+
+    // Ensure benign exception policies are never crowded out by multiple AML hits
+    const seenIds = new Set(topMatches.map((p) => p.id));
+    const missingExceptions = scored.filter(
+        (p) => p.action === "DE_ESCALATE_ALLOW" && !seenIds.has(p.id)
+    );
+
+    return [...topMatches, ...missingExceptions];
 }
 
 module.exports = {

@@ -206,3 +206,21 @@ test("PolicyRetriever ranks matching RBI policies via cosine similarity", () => 
     const tuitionPolicies = retrieveRelevantPolicies("accredited educational institutions tuition fees university", 1);
     assert.equal(tuitionPolicies[0].id, "EXCEPTION_RULE_01");
 });
+
+test("PolicyRetriever includes benign exception policy without duplicates when requested", () => {
+    const crowdedQuery =
+        "rapid inflow pass-through mule layering high balance drain 85% z-score outlier new beneficiary";
+    const withoutFlag = retrieveRelevantPolicies(crowdedQuery, 2);
+    assert.ok(!withoutFlag.some((p) => p.id === "EXCEPTION_RULE_01"));
+
+    const withFlag = retrieveRelevantPolicies(crowdedQuery, 3, { includeExceptions: true });
+    assert.equal(withFlag.filter((p) => p.id === "EXCEPTION_RULE_01").length, 1);
+    assert.equal(withFlag.length, new Set(withFlag.map((p) => p.id)).size);
+
+    const alreadyMatched = retrieveRelevantPolicies(
+        "accredited educational institutions tuition fees university",
+        2,
+        { includeExceptions: true }
+    );
+    assert.equal(alreadyMatched.filter((p) => p.id === "EXCEPTION_RULE_01").length, 1);
+});
